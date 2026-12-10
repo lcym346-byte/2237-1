@@ -9,7 +9,7 @@ import { buildCartPreviewOrder, getPrintSettings, printOrderLabels, printOrderRe
 import { hasOpenSession } from '../modules/report-session.js';
 import { getDailyRemaining, isDailySoldOut, getDailySoldToday, parseDailyLimit } from '../core/daily-limit.js';
 import { getCurrentBusinessDay } from '../core/biz-day.js';
-import { getRealtimeAuthUser, signInPOSWithGoogle, waitForAuthReady, _getRef, _dbApi } from '../modules/realtime-order-service.js';
+import { getRealtimeAuthUser, signInPOSWithGoogle, waitForAuthReady, _getRef, _dbApi, syncMenuToFirebase } from '../modules/realtime-order-service.js';
 // v20260525 新增：客顯同步（購物車更新時推送）
 import { displayCart, displayIdle } from '../modules/customer-display-service.js';
 
@@ -361,6 +361,49 @@ export function renderTabs(){
   });
 }
 
+// v1 補貨：點餐頁「今日已售完」按鈕連點 3 下才跳出補貨提示，避免誤觸。
+// 同一商品 2000ms 內的連點才累計；換商品或超過時間就從 1 重新算。
+// 補貨只加每日限量（新限量 = 原限量 + 補的份數；原限量為不限量時以今日已售為基數），
+// 不動今日已售 / 每日已售日期。線上點餐那邊沒有這個功能，顧客點不到。
+let soldOutTapTracker = { productId: null, count: 0, firstTapAt: 0 };
+const SOLD_OUT_TAP_WINDOW_MS = 2000;
+const SOLD_OUT_TAP_TRIGGER = 3;
+
+async function handleSoldOutTap(p){
+  if(!p) return;
+  const now = Date.now();
+  if(soldOutTapTracker.productId !== p.id || now - soldOutTapTracker.firstTapAt > SOLD_OUT_TAP_WINDOW_MS){
+    soldOutTapTracker = { productId: p.id, count: 1, firstTapAt: now };
+  } else {
+    soldOutTapTracker.count += 1;
+  }
+  if(soldOutTapTracker.count < SOLD_OUT_TAP_TRIGGER) return;
+  soldOutTapTracker = { productId: null, count: 0, firstTapAt: 0 };
+
+  const sold = getDailySoldToday(p, posCurrentBD());
+  const limit = parseDailyLimit(p.dailyLimit);
+  const limitText = limit === null ? '不限量' : `${limit} 份`;
+  const answer = prompt(`「${p.name}」今日已售完（今日已售 ${sold} / 限量 ${limitText} 份），要補幾份？`, '5');
+  if(answer === null) return;
+  const n = Math.floor(Number(String(answer).trim()));
+  if(!Number.isFinite(n) || n <= 0) return;
+
+  const newLimit = (limit === null ? sold : limit) + n;
+  p.dailyLimit = newLimit;
+  persistAll();
+  renderProducts();
+  // 商品管理聯動：state.products 是共用的，refreshAllViews 會重繪商品管理列表
+  // （文字版每日限量格子與編輯浮窗），切到商品管理時就會看到新限量。
+  if(typeof window.refreshAllViews === 'function'){ try{ window.refreshAllViews(); }catch(e){ console.warn('refreshAllViews 失敗：', e); } }
+  const remaining = newLimit - sold;
+  try{
+    await syncMenuToFirebase();
+    alert(`已補貨 ${n} 份，今日限量改為 ${newLimit} 份，今日剩 ${remaining} 份`);
+  }catch(err){
+    alert(`已補貨 ${n} 份，今日限量改為 ${newLimit} 份，今日剩 ${remaining} 份。\n但線上菜單同步失敗（${(err && err.message) || err}），線上點餐要等下次同步菜單才會更新。`);
+  }
+}
+
 export function renderProducts(){
   const keyword = document.getElementById('productSearch').value.trim();
   const grid = document.getElementById('productGrid');
@@ -391,8 +434,16 @@ export function renderProducts(){
       <button class="primary-btn full">${p.enabled===false ? '不可點選' : (dailySoldOut ? '今日已售完' : '加入')}</button>
     `;
     const btn = card.querySelector('button');
-    if(p.enabled===false || dailySoldOut) btn.disabled = true;
-    else btn.onclick = ()=> openProductConfigForNew(p.id);
+    if(p.enabled===false){
+      btn.disabled = true;
+    } else if(dailySoldOut){
+      // v1 補貨：售完按鈕不 disabled，連點 3 下才跳出補貨提示；平常點 1-2 下什麼都不做。
+      btn.disabled = false;
+      btn.title = '連點 3 下補貨';
+      btn.onclick = ()=> handleSoldOutTap(p);
+    } else {
+      btn.onclick = ()=> openProductConfigForNew(p.id);
+    }
     grid.appendChild(card);
   
   });
