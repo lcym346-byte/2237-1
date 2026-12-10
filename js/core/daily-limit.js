@@ -1,16 +1,22 @@
 /* 中文備註：單品每日限量（daily limit）純函式 v1
  * 規則：
  *   - dailyLimit：null = 不限量；>= 0 的整數 = 今日最多可賣份數。
+ *   - 設定上：999 = 不限量（999 以上也視為不限量）；0 = 售完。
+ *     舊資料裡空白 / null 仍視為不限量，不會壞掉。
  *   - dailySold / dailySoldDate：今日已售份數與其所屬營業日（YYYY-MM-DD）。
  *     只有 dailySoldDate 等於目前營業日時，dailySold 才算數；換日後視為 0。
  *   - 作廢／取消／退款在 v1 不回補庫存（見各呼叫端說明）。
  *   - 本檔不 import state、不碰 DOM、不碰 Firebase，方便單元測試。
  */
 
+/** 設定值：999（以上）= 不限量。0 = 售完。 */
+export const UNLIMITED_DAILY_LIMIT = 999;
+
 export function parseDailyLimit(value){
   if(value === null || value === undefined || value === '') return null;
   const n = Number(value);
   if(!Number.isFinite(n) || n < 0) return null;
+  if(n >= UNLIMITED_DAILY_LIMIT) return null;
   return Math.floor(n);
 }
 

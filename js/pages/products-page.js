@@ -546,8 +546,8 @@ export function renderProductsTable(){
       const _dlRemaining = getDailyRemaining(p, _bd);
       const _dlSoldOut = _dlLimit !== null && _dlSold >= _dlLimit;
       const _dlTitle = _dlLimit === null
-        ? '每日限量，空白=不限量；今日已售 ' + _dlSold + ' 份'
-        : '每日限量，空白=不限量；今日已售 ' + _dlSold + ' / 限量 ' + _dlLimit + ' 份，今日剩 ' + _dlRemaining + ' 份';
+        ? '每日限量，999=不限量；今日已售 ' + _dlSold + ' 份'
+        : '每日限量，999=不限量；今日已售 ' + _dlSold + ' / 限量 ' + _dlLimit + ' 份，今日剩 ' + _dlRemaining + ' 份';
 
       const row = document.createElement('div');
       row.className = 'draggable';          // 給 drag-sort 用
@@ -561,7 +561,7 @@ export function renderProductsTable(){
         '<span class="drag-handle" style="flex:0 0 20px;text-align:center;cursor:grab;color:#94a3b8;font-size:'+fsName+'px">⣿</span>'+
         '<span style="flex:0 0 24px;text-align:center;color:'+dotColor+';font-size:'+(fsName+2)+'px">'+(off?'⛔':'●')+'</span>'+
         '<span style="flex:1;font-weight:600;color:'+nameColor+';overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+escapeHtml(p.name)+(off?'（已下架）':'')+'</span>' +
-        '<input class="daily-limit-input" type="number" min="0" step="1" placeholder="不限量" title="'+escapeAttr(_dlTitle)+'" value="'+(_dlLimit === null ? '' : String(_dlLimit))+'" ' +
+        '<input class="daily-limit-input" type="number" min="0" step="1" placeholder="999" title="'+escapeAttr(_dlTitle)+'" value="'+(_dlLimit === null ? '999' : String(_dlLimit))+'" ' +
           'style="flex:0 0 52px;width:52px;padding:2px;text-align:center;border:1px solid '+(_dlSoldOut ? '#dc2626' : '#cbd5e1')+';border-radius:6px;font-size:'+fsMeta+'px;'+(_dlSoldOut ? 'background:#fef2f2;color:#dc2626' : '')+'">' +
         '<span style="flex:0 0 90px;color:'+(off?'#dc2626':'#64748b')+';font-size:'+fsMeta+'px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+escapeHtml(p.category)+'</span>'+
         '<span style="flex:0 0 64px;text-align:right;font-weight:700;color:'+priceColor+'">'+money(p.price)+'</span>'+
@@ -732,7 +732,7 @@ export function resetProductForm(){
   const ovEl2 = document.getElementById('productOnlineVisible');
   if (ovEl2) ovEl2.value = 'true';
   const dlEl = document.getElementById('productDailyLimit');
-  if (dlEl) dlEl.value = '';
+  if (dlEl) dlEl.value = '999';
   renderDailySoldText(null);
   renderCategoryOptions();
   if(catEl) catEl.value = '未分類';
@@ -787,7 +787,7 @@ function openProductForm(product){
   const ovEl = document.getElementById('productOnlineVisible');
   if (ovEl) ovEl.value = String(product.onlineVisible !== false);
   const dlEl = document.getElementById('productDailyLimit');
-  if (dlEl) dlEl.value = parseDailyLimit(product.dailyLimit) === null ? '' : String(parseDailyLimit(product.dailyLimit));
+  if (dlEl) dlEl.value = parseDailyLimit(product.dailyLimit) === null ? '999' : String(parseDailyLimit(product.dailyLimit));
   renderDailySoldText(product);
   renderCategoryOptions();
   document.getElementById('productCategory').value = product.category || '未分類';
@@ -1363,7 +1363,7 @@ export function initProductsPage(){
     const resolvedUrl = resolveImageUrlBySku(sku);
     const imageFromForm = document.getElementById('productImageData')?.value || '';
     // v1 每日限量：儲存時保留既有商品的 soldOut / dailySold / dailySoldDate，
-    // 只改 dailyLimit（空白 = 不限量）。舊程式在這裡會把 soldOut 丟掉，已一併修正。
+    // 只改 dailyLimit（999 = 不限量）。舊程式在這裡會把 soldOut 丟掉，已一併修正。
     const _existing = state.products.find(p=>p.id===productIdVal);
     const product = {
       id: productIdVal,
