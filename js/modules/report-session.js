@@ -13,7 +13,8 @@
 import { state, persistAll } from '../core/store.js';
 import { deepCopy, money } from '../core/utils.js';
 import { _getRef, _dbApi } from './realtime-order-service.js';
-import { getBusinessDay } from '../core/biz-day.js';
+import { getBusinessDay, getCurrentBusinessDay } from '../core/biz-day.js';
+import { resetAllDailyCounts } from '../core/daily-limit.js';
 
 
 // ── 鈔票/硬幣面額（由大至小）──
@@ -148,6 +149,10 @@ export function startSession(opts){
     note: ''
   };
   state.reports.currentSession = session;
+
+  // v1 每日限量：開班時把全部商品的今日已售重設為 0、日期設為開班當下的營業日。
+  // 注意：同一營業日內關班再開班也會重設（今日已售歸零），店員需留意。
+  resetAllDailyCounts(state.products, getCurrentBusinessDay(getBH()));
 
   attachOrphanOrdersToSession(session.id);
 

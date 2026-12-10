@@ -3,11 +3,21 @@ import { state, persistAll } from '../core/store.js';
 import { deepCopy, id } from '../core/utils.js';
 //import { getDiscountResult, getDiscountType } from './cart-service.js';
 import { getCurrentSession } from './report-session.js';
+import { consumeDailyStock } from '../core/daily-limit.js';
+import { getCurrentBusinessDay } from '../core/biz-day.js';
 // v20260525 新增：付款完成後同步到客顯
 import { displayPaid } from './customer-display-service.js';
 
 
 export function createOrUpdateOrder(paymentMethod){
+  // v1 每日限量：建單前先檢查剩餘、不足就擋下（throw，購物車不清空、不建單）、
+  // 成功才扣 dailySold。待付款單也要扣（已開始做餐）；之後 markPendingOrderPaid
+  // 收款時不要重複扣。折扣品項（_discount_）不佔庫存。
+  // 注意：預約單目前按「結帳當日」扣，不按預約取餐日扣（v1 限制）。
+  const _bd = getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
+  consumeDailyStock(state.products, state.cart
+    .filter(x => x && x.productId && x.productId !== '_discount_' && Number(x.qty) > 0)
+    .map(x => ({ productId: x.productId, qty: Number(x.qty) })), _bd);
   const subtotal = state.cart.reduce((s,x)=>s + (x.basePrice + x.extraPrice) * x.qty, 0);
   const discountAmount = 0;
   const total = subtotal;

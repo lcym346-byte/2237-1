@@ -296,6 +296,11 @@
               <option value="false">僅本機POS</option>
             </select>
           </div>
+          <div class="form-row">
+            <label>每日限量（空白 = 不限量）</label>
+            <input id="productDailyLimit" type="number" min="0" step="1" placeholder="空白 = 不限量">
+            <div id="productDailySoldText" class="muted" style="font-size:12px;margin-top:4px"></div>
+          </div>
         </div>
         <div class="form-row image-row">
           <label>商品圖片（由 SKU 自動對應，請先到設定 → 匯入 SKU 對應表）</label>
@@ -888,6 +893,7 @@
       <button id="closeProductConfigModal" class="ghost-btn">✕</button>
     </div>
     <div id="productConfigModules" style="margin-top:12px"></div>
+    <div id="dailyLimitHint" class="muted" style="margin-top:8px;font-size:13px"></div>
     <div style="margin-top:12px">
       <label style="font-size:13px;font-weight:600;color:#475569">備註</label>
       <input id="itemNoteInput" placeholder="例如：不要辣、去冰" style="width:100%;margin-top:4px;box-sizing:border-box">

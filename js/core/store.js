@@ -14,6 +14,8 @@
  *   - 顧客主檔、列印欄位、業務時間、Google Drive 備份等
  */
 import { STORE_CONFIG } from './store-config.js';
+import { parseDailyLimit, resetAllDailyCounts } from './daily-limit.js';
+import { getCurrentBusinessDay } from './biz-day.js';
 const DEFAULT_CATEGORIES = ['未分類','主餐','炸物','飲料','小菜','套餐','甜點'];
 
 const DEFAULT_MODULES = [
@@ -202,6 +204,10 @@ function normalizeProducts(products, modulesRef){
       image: p.image || '',
       enabled: p.enabled !== false,
       soldOut: p.soldOut === true,
+      // v1 每日限量：null = 不限量；dailySold 只在 dailySoldDate 等於目前營業日時算數
+      dailyLimit: parseDailyLimit(p.dailyLimit),
+      dailySold: Math.max(0, Math.floor(Number(p.dailySold) || 0)),
+      dailySoldDate: typeof p.dailySoldDate === 'string' ? p.dailySoldDate : '',
       sortOrder: Number(p.sortOrder || 0),
       sizes: Array.isArray(p.sizes) ? p.sizes.map(s => ({
         name: String(s.name || '').trim(),
@@ -528,11 +534,22 @@ function syncStoreToDashboard(){
 // ─────────────────────────────────────────────
 export const state = buildDefaultState();
 
+// v1 每日限量：載入時若營業日已換日，把全部商品的今日已售重設為 0。
+// 只看日期，不看有沒有開班；同一營業日內呼叫不會動到已售數字。
+function rolloverDailyCountsForToday(){
+  try{
+    const bd = getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
+    if(!bd) return;
+    resetAllDailyCounts(state.products, bd);
+  }catch(e){ console.warn('[daily-limit] 換日重設失敗（不影響載入）:', e); }
+}
+
 (function hydrateState(){
   // 第一輪：同步讀 localStorage
   let saved = null;
   try { saved = loadPersistedSync(); } catch (e) { console.error('loadPersistedSync exception:', e); }
   if (saved) applyHydrate(saved);
+  rolloverDailyCountsForToday();
 
   // 套用店家綁定（STORE_CONFIG 寫死優先）+ 同步 dashboard
   applyStoreBindingFromUrl(state);
@@ -555,6 +572,7 @@ export const state = buildDefaultState();
         } else {
           // localStorage 為空（例如 iPad 釋放空間清掉了）→ 用 IDB 當還原來源
           applyHydrate(idbData);
+          rolloverDailyCountsForToday();
           applyStoreBindingFromUrl(state);
           syncStoreToDashboard();
           try { window.dispatchEvent(new CustomEvent('pos-state-hydrated', { detail: { source: 'idb' } })); } catch (e) {}
@@ -700,6 +718,7 @@ async function tryRestoreFromCloud(){
 
     if (confirm(msg)) {
       applyHydrate(val.data);
+      rolloverDailyCountsForToday();
       state.settings.cloudBackup = state.settings.cloudBackup || JSON.parse(JSON.stringify(DEFAULT_CLOUD_BACKUP));
       state.settings.cloudBackup.lastRestoreAt = new Date().toISOString();
       state.settings.cloudBackup.status = '已從雲端還原';

@@ -5,6 +5,8 @@ import { escapeHtml, escapeAttr, money, id, deepCopy } from '../core/utils.js';
 import { openCategoryManage, closeCategoryManage, renderCategoryManage, saveCategoryManage } from '../modules/product-category-manager.js';
 import { openModuleManage, closeModuleManage, renderModuleManage, saveModuleManage } from '../modules/product-module-manager.js';
 import { syncMenuToFirebase, getRealtimeConfig } from '../modules/realtime-order-service.js';
+import { parseDailyLimit, getDailySoldToday, getDailyRemaining } from '../core/daily-limit.js';
+import { getCurrentBusinessDay } from '../core/biz-day.js';
 import { enableDragSort } from '../modules/drag-sort.js';
 
 // 主機自動推送雲端：從機呼叫不會丟錯，只 console
@@ -670,6 +672,25 @@ export function renderProductsTable(){
 }
 
 
+// v1 每日限量：編輯浮窗的「今日已售 X / 限量 Y」唯讀文字
+function renderDailySoldText(product){
+  const el = document.getElementById('productDailySoldText');
+  if(!el) return;
+  if(!product){
+    el.textContent = '';
+    return;
+  }
+  const bd = getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
+  const sold = getDailySoldToday(product, bd);
+  const limit = parseDailyLimit(product.dailyLimit);
+  if(limit === null){
+    el.textContent = `今日已售 ${sold} 份（不限量）`;
+  } else {
+    const remaining = getDailyRemaining(product, bd);
+    el.textContent = `今日已售 ${sold} / 限量 ${limit} 份，今日剩 ${remaining} 份`;
+  }
+}
+
 export function resetProductForm(){
   const idEl = document.getElementById('productId');
   const nameEl = document.getElementById('productName');
@@ -690,6 +711,9 @@ export function resetProductForm(){
   if(enabledEl) enabledEl.value = 'true';
   const ovEl2 = document.getElementById('productOnlineVisible');
   if (ovEl2) ovEl2.value = 'true';
+  const dlEl = document.getElementById('productDailyLimit');
+  if (dlEl) dlEl.value = '';
+  renderDailySoldText(null);
   renderCategoryOptions();
   if(catEl) catEl.value = '未分類';
   state.editModules = [];
@@ -742,6 +766,9 @@ function openProductForm(product){
   document.getElementById('productEnabled').value = String(product.enabled!==false);
   const ovEl = document.getElementById('productOnlineVisible');
   if (ovEl) ovEl.value = String(product.onlineVisible !== false);
+  const dlEl = document.getElementById('productDailyLimit');
+  if (dlEl) dlEl.value = parseDailyLimit(product.dailyLimit) === null ? '' : String(parseDailyLimit(product.dailyLimit));
+  renderDailySoldText(product);
   renderCategoryOptions();
   document.getElementById('productCategory').value = product.category || '未分類';
   state.editModules = deepCopy(product.modules||[]);
@@ -1315,6 +1342,9 @@ export function initProductsPage(){
     // 若 SKU 對應到圖庫，使用對應 URL；否則沿用既有 image 欄
     const resolvedUrl = resolveImageUrlBySku(sku);
     const imageFromForm = document.getElementById('productImageData')?.value || '';
+    // v1 每日限量：儲存時保留既有商品的 soldOut / dailySold / dailySoldDate，
+    // 只改 dailyLimit（空白 = 不限量）。舊程式在這裡會把 soldOut 丟掉，已一併修正。
+    const _existing = state.products.find(p=>p.id===productIdVal);
     const product = {
       id: productIdVal,
       sku: sku,
@@ -1322,6 +1352,10 @@ export function initProductsPage(){
       price: Number(document.getElementById('productPrice').value || 0),
       category: document.getElementById('productCategory').value || '未分類',
       enabled: document.getElementById('productEnabled').value === 'true',
+      soldOut: _existing ? _existing.soldOut === true : false,
+      dailyLimit: parseDailyLimit(document.getElementById('productDailyLimit')?.value),
+      dailySold: _existing ? Math.max(0, Math.floor(Number(_existing.dailySold) || 0)) : 0,
+      dailySoldDate: _existing && typeof _existing.dailySoldDate === 'string' ? _existing.dailySoldDate : '',
       image: resolvedUrl || imageFromForm,
       description: (document.getElementById('productDescription')?.value || '').trim().slice(0, 60),
       modules: deepCopy(state.editModules || []),

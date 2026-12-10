@@ -7,6 +7,8 @@ import { getDiscountResult, getDiscountType, setDiscountType, handleDiscountInpu
 import { createOrUpdateOrder, markPendingOrderPaid } from '../modules/order-service.js';
 import { buildCartPreviewOrder, getPrintSettings, printOrderLabels, printOrderReceipt, printKitchenCopies, printNumberTicket, openCashDrawer, getReceiptHtml } from '../modules/print-service.js';
 import { hasOpenSession } from '../modules/report-session.js';
+import { getDailyRemaining, isDailySoldOut, getDailySoldToday, parseDailyLimit } from '../core/daily-limit.js';
+import { getCurrentBusinessDay } from '../core/biz-day.js';
 import { getRealtimeAuthUser, signInPOSWithGoogle, waitForAuthReady, _getRef, _dbApi } from '../modules/realtime-order-service.js';
 // v20260525 新增：客顯同步（購物車更新時推送）
 import { displayCart, displayIdle } from '../modules/customer-display-service.js';
@@ -148,17 +150,51 @@ function getSizeSuffix(product){
   return '';
 }
 
+// ── v1 每日限量：POS 端共用小工具 ──
+function posCurrentBD(){
+  return getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
+}
+function posCartQtyForProduct(productId, excludeRowId){
+  return (state.cart || []).reduce((s, x) => s + ((x.productId === productId && x.rowId !== excludeRowId) ? Number(x.qty || 0) : 0), 0);
+}
+// 設定視窗裡「這次最多還能加幾份」：剩餘 − 購物車裡同品項已有的份數（編輯模式排除正在改的那一列）。
+// 不限量回傳 null；已售完回傳 0。
+function posMaxQtyForConfig(product){
+  const remaining = getDailyRemaining(product, posCurrentBD());
+  if(!Number.isFinite(remaining)) return null;
+  const excludeRowId = state.configTarget && state.configTarget.mode === 'edit' ? state.configTarget.rowId : null;
+  return Math.max(0, remaining - posCartQtyForProduct(product.id, excludeRowId));
+}
+function posDailyHintText(product){
+  const limit = parseDailyLimit(product.dailyLimit);
+  if(limit === null) return '';
+  const bd = posCurrentBD();
+  const sold = getDailySoldToday(product, bd);
+  const remaining = getDailyRemaining(product, bd);
+  if(remaining <= 0) return `今日已售完（今日已售 ${sold} / 限量 ${limit} 份）`;
+  return `今日已售 ${sold} / 限量 ${limit} 份，今日剩 ${remaining} 份`;
+}
+
 function updateItemPricePreview(product){
   let add = 0;
   const selections = flattenSelections(product);
   selections.forEach(s=> add += Number(s.price || 0));
-  const qty = Math.max(1, Number(document.getElementById('itemQtyInput').value || 1));
+  const qtyEl = document.getElementById('itemQtyInput');
+  let qty = Math.max(1, Number(qtyEl.value || 1));
+  // v1 每日限量：數量框（包含 ＋/− 鈕，它們會觸發 input 事件）不得超過本次可加份數
+  const max = posMaxQtyForConfig(product);
+  if(max !== null){
+    if(max <= 0){ qty = 1; }
+    else if(qty > max){ qty = max; qtyEl.value = String(max); }
+  }
   const subtotal = (getEffectiveBasePrice(product) + add) * qty;
   document.getElementById('itemPricePreview').textContent = '小計：' + money(subtotal);
 }
 
 function renderProductConfig(product){
   document.getElementById('productConfigTitle').textContent = product.name + ' - 設定';
+  const hintEl = document.getElementById('dailyLimitHint');
+  if(hintEl) hintEl.textContent = posDailyHintText(product);
   const wrap = document.getElementById('productConfigModules');
   wrap.innerHTML = '';
   const sizes = Array.isArray(product.sizes) ? product.sizes : [];
@@ -251,6 +287,8 @@ function renderProductConfig(product){
 function openProductConfigForNew(productId){
   const product = state.products.find(p=>p.id===productId);
   if(!product || product.enabled === false) return;
+  // v1 每日限量：今日已售完的商品不開設定視窗
+  if(isDailySoldOut(product, posCurrentBD())){ alert(`「${product.name}」今日已售完`); return; }
   state.configTarget = {mode:'new', productId};
   state.currentSelections = createConfigState(product);
   document.getElementById('itemNoteInput').value = '';
@@ -339,17 +377,21 @@ export function renderProducts(){
   list.forEach(p=>{
     const moduleNames = (p.modules||[]).map(att=> state.modules.find(m=>m.id===att.moduleId)?.name).filter(Boolean);
     const card = document.createElement('div');
+    const dailySoldOut = isDailySoldOut(p, posCurrentBD());
+    const dailyLimit = parseDailyLimit(p.dailyLimit);
     card.className = 'product-card' + (p.enabled===false ? ' disabled' : '');
     card.innerHTML = `
       ${state.settings.showProductImages && p.image ? `<div class="product-card-image-wrap"><img class="product-card-image" src="${escapeHtml(p.image)}" alt="${escapeHtml(p.name)}"></div>` : ''}
       <h3>${escapeHtml(p.name)}</h3>
       <div class="price">${money(p.price)}</div>
       <div class="meta">${escapeHtml(p.category)}${moduleNames.length ? '・' + escapeHtml(moduleNames.join('/')) : ''}</div>
+      ${dailyLimit !== null && !dailySoldOut ? `<div class="meta" style="color:#b45309">今日剩 ${getDailyRemaining(p, posCurrentBD())} 份</div>` : ''}
       ${p.enabled===false ? '<span class="badge off">已停售</span>' : ''}
-      <button class="primary-btn full">${p.enabled===false ? '不可點選' : '加入'}</button>
+      ${dailySoldOut ? '<span class="badge off">今日已售完</span>' : ''}
+      <button class="primary-btn full">${p.enabled===false ? '不可點選' : (dailySoldOut ? '今日已售完' : '加入')}</button>
     `;
     const btn = card.querySelector('button');
-    if(p.enabled===false) btn.disabled = true;
+    if(p.enabled===false || dailySoldOut) btn.disabled = true;
     else btn.onclick = ()=> openProductConfigForNew(p.id);
     grid.appendChild(card);
   
@@ -417,7 +459,18 @@ export function renderCart(){
       const buttons = row.querySelectorAll('button');
       let btnIdx = 0;
       buttons[btnIdx++].onclick = ()=>{ item.qty = Math.max(1, item.qty-1); renderCart(); };
-      buttons[btnIdx++].onclick = ()=>{ item.qty += 1; renderCart(); };
+      // v1 每日限量：購物車 ＋ 不得超過今日剩餘（已含購物車裡同品項的份數）
+      buttons[btnIdx++].onclick = ()=>{
+        const prod = state.products.find(p=>p.id===item.productId);
+        if(prod){
+          const remaining = getDailyRemaining(prod, posCurrentBD());
+          if(Number.isFinite(remaining) && posCartQtyForProduct(prod.id) >= remaining){
+            alert(`「${prod.name}」今日剩 ${remaining} 份，無法再加`);
+            return;
+          }
+        }
+        item.qty += 1; renderCart();
+      };
       if(item.productId !== '_discount_'){
         buttons[btnIdx++].onclick = ()=> openProductConfigForEdit(item.rowId);
       }
@@ -541,7 +594,13 @@ if(order){
 
     }
 
-    order = createOrUpdateOrder(paymentMethod);
+    // v1 每日限量：建單時剩餘不足會 throw，這裡擋下並留在付款視窗，不建單、不清空購物車
+    try{
+      order = createOrUpdateOrder(paymentMethod);
+    }catch(e){
+      alert(e && e.message ? e.message : '今日限量不足，無法結帳');
+      return;
+    }
     document.getElementById('paymentModal').classList.add('hidden');
     persistAll();
     window.refreshAllViews();
@@ -801,7 +860,11 @@ export function initPOSPage(){
         title: '數量',
         hint: '請輸入數量（最少 1）',
         onConfirm: (val)=>{
-          const q = Math.max(1, Math.floor(Number(val) || 0));
+          let q = Math.max(1, Math.floor(Number(val) || 0));
+          // v1 每日限量：數字鍵盤輸入的數量也不得超過本次可加份數
+          const _p = state.products.find(x=>x.id===state.configTarget?.productId);
+          const _max = _p ? posMaxQtyForConfig(_p) : null;
+          if(_max !== null) q = Math.min(q, Math.max(1, _max));
           qtyEl.value = q;
           // 觸發既有的 input 監聽，更新小計預覽
           qtyEl.dispatchEvent(new Event('input', { bubbles:true }));
@@ -844,6 +907,10 @@ export function initPOSPage(){
     }
 const selections = flattenSelections(product);
     const extra = selections.reduce((s,x)=>s + Number(x.price||0), 0);
+    // v1 每日限量：這次加入的份數不得超過本次可加份數；已售完直接擋下
+    const maxQty = posMaxQtyForConfig(product);
+    if(maxQty !== null && maxQty <= 0){ alert(`「${product.name}」今日已售完`); return; }
+    const reqQty = Math.max(1, Number(document.getElementById('itemQtyInput').value || 1));
     const payload = {
       rowId: state.configTarget.mode === 'edit' ? state.configTarget.rowId : id(),
             productId: product.id,
@@ -851,7 +918,7 @@ const selections = flattenSelections(product);
       basePrice: getEffectiveBasePrice(product),
       sizeIndex: state.currentSizeIndex,
 
-      qty: Math.max(1, Number(document.getElementById('itemQtyInput').value || 1)),
+      qty: maxQty === null ? reqQty : Math.min(reqQty, maxQty),
       note: document.getElementById('itemNoteInput').value.trim(),
       selections,
       extraPrice: extra,

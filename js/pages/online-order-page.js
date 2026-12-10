@@ -10,6 +10,31 @@ import { getRealtimeConfig, pushOnlineOrder, watchCustomerOrder, fetchMenuFromFi
 import { lookupOrdersByCustomer, getPointsBalance } from '../modules/customer-service.js';
 import { mountPromotionOnlineUI, refreshPromotionDisplay, getCurrentPromotionResult } from '../modules/promotion-ui.js';
 import { pullPromotionsFromCloud, getPaymentRewardPoints } from '../modules/promotion-service.js';
+import { getDailyRemaining, isDailySoldOut, getDailySoldToday, parseDailyLimit, validateDailyStock } from '../core/daily-limit.js';
+import { getCurrentBusinessDay } from '../core/biz-day.js';
+
+// ── v1 每日限量：線上點餐端共用小工具（顧客端只顯示、只檢查，絕不自己扣庫存）──
+function onlineCurrentBD(){
+  return getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
+}
+function onlineCartQtyForProduct(productId, excludeRowId){
+  return (onlineState.cart || []).reduce((s, x) => s + ((x.productId === productId && x.rowId !== excludeRowId) ? Number(x.qty || 0) : 0), 0);
+}
+function onlineMaxQtyForConfig(product){
+  const remaining = getDailyRemaining(product, onlineCurrentBD());
+  if(!Number.isFinite(remaining)) return null;
+  const excludeRowId = onlineState.configTarget && onlineState.configTarget.mode === 'edit' ? onlineState.configTarget.rowId : null;
+  return Math.max(0, remaining - onlineCartQtyForProduct(product.id, excludeRowId));
+}
+function onlineDailyHintText(product){
+  const limit = parseDailyLimit(product.dailyLimit);
+  if(limit === null) return '';
+  const bd = onlineCurrentBD();
+  const sold = getDailySoldToday(product, bd);
+  const remaining = getDailyRemaining(product, bd);
+  if(remaining <= 0) return `今日已售完（今日已售 ${sold} / 限量 ${limit} 份）`;
+  return `今日已售 ${sold} / 限量 ${limit} 份，今日剩 ${remaining} 份`;
+}
 
 
 const onlineState = {
@@ -200,6 +225,8 @@ function renderProducts(){
     const moduleNames = (p.modules||[]).map(att=> state.modules.find(m=>m.id===att.moduleId)?.name).filter(Boolean);
     const card = document.createElement('div');
     card.className = 'online-product-card';
+    const dailySoldOut = isDailySoldOut(p, onlineCurrentBD());
+    const dailyLimit = parseDailyLimit(p.dailyLimit);
     card.innerHTML = `
       ${p.image ? `<div class="online-product-image"><img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.name)}"></div>` : '<div class="online-product-image"></div>'}
       <div class="online-product-body">
@@ -208,10 +235,12 @@ function renderProducts(){
           <div class="online-product-price">${money(p.price)}</div>
         </div>
         ${p.description ? `<div class="online-product-desc">${escapeHtml(p.description)}</div>` : ''}
-        <div class="online-product-footer"><button class="primary-btn full">加入購物車</button></div>
+        ${dailyLimit !== null && !dailySoldOut ? `<div class="muted" style="color:#b45309">今日剩 ${getDailyRemaining(p, onlineCurrentBD())} 份</div>` : ''}
+        ${dailySoldOut ? `<div class="muted" style="color:#dc2626">今日已售完</div>` : ''}
+        <div class="online-product-footer"><button class="primary-btn full" ${dailySoldOut ? 'disabled' : ''}>${dailySoldOut ? '今日已售完' : '加入購物車'}</button></div>
       </div>
     `;
-    card.querySelector('button').onclick = ()=> openProductConfigForNew(p.id);
+    if(!dailySoldOut) card.querySelector('button').onclick = ()=> openProductConfigForNew(p.id);
     grid.appendChild(card);
   });
 }
@@ -220,12 +249,18 @@ function updateItemPricePreview(product){
   let add = 0;
   const selections = flattenSelections(product);
   selections.forEach(s=> add += Number(s.price || 0));
-  const qty = Math.max(1, Number(document.getElementById('onlineItemQtyInput').value || 1));
+  const qtyEl = document.getElementById('onlineItemQtyInput');
+  let qty = Math.max(1, Number(qtyEl.value || 1));
+  // v1 每日限量：數量不得超過本次可加份數
+  const max = onlineMaxQtyForConfig(product);
+  if(max !== null && max > 0 && qty > max){ qty = max; qtyEl.value = String(max); }
   document.getElementById('onlineItemPricePreview').textContent = '小計：' + money((getEffectiveBasePrice(product) + add) * qty);}
 
 
 function renderProductConfig(product){
   document.getElementById('onlineModalTitle').textContent = product.name;
+  const hintEl = document.getElementById('onlineDailyLimitHint');
+  if(hintEl) hintEl.textContent = onlineDailyHintText(product);
   const imageWrap = document.getElementById('onlineModalImageWrap');
   imageWrap.innerHTML = '';
   imageWrap.classList.add('hidden');
@@ -305,6 +340,8 @@ const required = (att.requiredOverride == null) ? mod.required : att.requiredOve
 function openProductConfigForNew(productId){
   const product = state.products.find(p=>p.id===productId && p.enabled!==false);
   if(!product) return;
+  // v1 每日限量：今日已售完的商品不開設定視窗
+  if(isDailySoldOut(product, onlineCurrentBD())){ alert(`「${product.name}」今日已售完`); return; }
   onlineState.configTarget = { mode:'new', productId };
   onlineState.currentSelections = createConfigState(product);
   document.getElementById('onlineItemNoteInput').value = '';
@@ -370,7 +407,18 @@ function renderCart(){
         </div>
       `;
       row.querySelector('.minus-btn').onclick = ()=>{ item.qty = Math.max(1, item.qty - 1); renderCart(); };
-      row.querySelector('.plus-btn').onclick = ()=>{ item.qty += 1; renderCart(); };
+      // v1 每日限量：購物車 ＋ 不得超過今日剩餘（以最近一次菜單同步的數字為準）
+      row.querySelector('.plus-btn').onclick = ()=>{
+        const prod = state.products.find(p=>p.id===item.productId);
+        if(prod){
+          const remaining = getDailyRemaining(prod, onlineCurrentBD());
+          if(Number.isFinite(remaining) && onlineCartQtyForProduct(prod.id) >= remaining){
+            alert(`「${prod.name}」今日剩 ${remaining} 份，無法再加`);
+            return;
+          }
+        }
+        item.qty += 1; renderCart();
+      };
       row.querySelector('.edit-btn').onclick = ()=> openProductConfigForEdit(item.rowId);
       row.querySelector('.delete-btn').onclick = ()=>{ onlineState.cart = onlineState.cart.filter(x => x.rowId !== item.rowId); renderCart(); };
       list.appendChild(row);
@@ -621,6 +669,15 @@ function refreshOnlineTotals(){
 // ============================================================
 async function submitOnlineOrder(){
   if(!onlineState.cart.length) return alert('請先加入商品');
+  // v1 每日限量：送單前再檢查一次剩餘（以最近一次菜單同步的數字為準）；
+  // 顧客端只檢查、不扣庫存，真正扣庫存是在 POS 端確認接單時。
+  try{
+    validateDailyStock(state.products, onlineState.cart
+      .filter(x => x && x.productId && Number(x.qty) > 0)
+      .map(x => ({ productId: x.productId, qty: Number(x.qty) })), onlineCurrentBD());
+  }catch(e){
+    return alert(e && e.message ? e.message : '今日限量不足，請調整購物車');
+  }
   if(!onlineState.storeCode) return alert('缺少店家代碼，請從店家提供的 QR code 重新進入');
 
   const name = document.getElementById('onlineCustomerName').value.trim();
@@ -992,6 +1049,10 @@ async function init(){
     }
     const selections = flattenSelections(product);
     const extra = selections.reduce((s,x)=>s + Number(x.price||0), 0);
+    // v1 每日限量：這次加入的份數不得超過本次可加份數；已售完直接擋下（顧客端只檢查，不扣庫存）
+    const maxQty = onlineMaxQtyForConfig(product);
+    if(maxQty !== null && maxQty <= 0){ alert(`「${product.name}」今日已售完`); return; }
+    const reqQty = Math.max(1, Number(document.getElementById('onlineItemQtyInput').value || 1));
     const payload = {
       rowId: onlineState.configTarget?.mode === 'edit' ? onlineState.configTarget.rowId : id(),
       productId: product.id,
@@ -999,7 +1060,7 @@ async function init(){
 basePrice: getEffectiveBasePrice(product),
 sizeIndex: onlineState.currentSizeIndex,
 
-      qty: Math.max(1, Number(document.getElementById('onlineItemQtyInput').value || 1)),
+      qty: maxQty === null ? reqQty : Math.min(reqQty, maxQty),
       note: document.getElementById('onlineItemNoteInput').value.trim(),
       selections,
       extraPrice: extra

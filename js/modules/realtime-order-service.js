@@ -9,6 +9,8 @@
 import { state, persistAll } from '../core/store.js';
 import { getCurrentSession } from './report-session.js';
 import { fmtLocalDateTime } from '../core/utils.js';
+import { consumeDailyStock, parseDailyLimit, getDailySoldToday } from '../core/daily-limit.js';
+import { getCurrentBusinessDay } from '../core/biz-day.js';
 
 
 const FIREBASE_BASE = 'https://www.gstatic.com/firebasejs/10.12.2';
@@ -656,13 +658,36 @@ export async function confirmOnlineOrder(orderId, prepTimeMinutes = 0, replyMess
     : null;
   const safeReplyMessage = String(replyMessage || '').trim().slice(0, 120);
 
-  await dbApi.update(ref, {
-    status: 'confirmed',
-    prepTimeMinutes: safePrepMinutes || null,
-    estimatedReadyAt: estimatedReadyAt || null,
-    replyMessage: safeReplyMessage || null,
-    updatedAt: new Date().toISOString()
-  });
+  // v1 每日限量：確認接單才扣庫存（顧客送單、POS 還沒確認時不扣；拒絕不扣）。
+  // 先檢查＋先扣，剩餘不足就 throw、訂單維持待確認；Firebase 更新失敗時把扣掉的份數回補。
+  // 注意：預約單目前按「確認當日」扣，不按預約取餐日扣（v1 限制）。
+  const _bd = getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
+  const _items = (order.items || [])
+    .filter(it => it && it.productId && Number(it.qty) > 0)
+    .map(it => ({ productId: it.productId, qty: Number(it.qty) }));
+  let _consumed = [];
+  try{
+    _consumed = consumeDailyStock(state.products, _items, _bd);
+  }catch(e){
+    throw new Error(e && e.message ? e.message : '今日限量不足，無法確認接單');
+  }
+  try{
+    await dbApi.update(ref, {
+      status: 'confirmed',
+      prepTimeMinutes: safePrepMinutes || null,
+      estimatedReadyAt: estimatedReadyAt || null,
+      replyMessage: safeReplyMessage || null,
+      updatedAt: new Date().toISOString()
+    });
+  }catch(e){
+    // 回補：Firebase 沒更新成功，本地剛扣的份數要還回去
+    _consumed.forEach(c => {
+      const p = (state.products || []).find(x => x && x.id === c.productId);
+      if(p) p.dailySold = Math.max(0, Math.floor(Number(p.dailySold || 0)) - Number(c.qty || 0));
+    });
+    persistAll();
+    throw e;
+  }
 
   const cfg = ensureRealtimeConfig();
   cfg.lastConfirmedAt = new Date().toISOString();
@@ -797,6 +822,24 @@ export async function fetchStoreHoursFromFirebase(storeCode){
 
 
 
+// ── v1 每日限量：菜單合併／上傳共用 ──
+// 合併時本機今日已售不被雲端／範本覆蓋：取兩邊「今日」已售較大者，
+// 避免另一台 POS 已賣掉的份數被舊數字蓋回去；限量以本機設定為準，本機沒有才用雲端。
+function mergeDailyFields(localProd, cloudProd, bd){
+  const lp = localProd || null;
+  const cp = cloudProd || {};
+  const limit = lp ? parseDailyLimit(lp.dailyLimit) : parseDailyLimit(cp.dailyLimit);
+  const sold = Math.max(lp ? getDailySoldToday(lp, bd) : 0, getDailySoldToday(cp, bd));
+  return { dailyLimit: limit, dailySold: sold, dailySoldDate: sold > 0 ? bd : '' };
+}
+function dailyFieldsForUpload(p){
+  return {
+    dailyLimit: parseDailyLimit(p ? p.dailyLimit : null),
+    dailySold: Math.max(0, Math.floor(Number(p && p.dailySold) || 0)),
+    dailySoldDate: p && typeof p.dailySoldDate === 'string' ? p.dailySoldDate : ''
+  };
+}
+
 // ============================================================
 // 菜單同步（維持用 projectId，所有店共用）
 // ============================================================
@@ -828,7 +871,8 @@ export async function syncMenuToFirebase(){
     sortOrder: p.sortOrder || 0,
     sizes: Array.isArray(p.sizes) ? p.sizes.map(s => ({ name: String(s.name||'').trim(), price: Number(s.price||0) })) : [],
     enabled: p.enabled !== false, 
-    soldOut: p.soldOut === true
+    soldOut: p.soldOut === true,
+    ...dailyFieldsForUpload(p)
 
   };
 }),
@@ -906,12 +950,15 @@ export async function fetchTemplateMenuFromHQ(){
     localProds.forEach(p => { if(p && p.id) localMap[p.id] = p; });
     const merged = [];
     const usedIds = new Set();
+    const _bd = getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
     data.products.forEach(cp => {
       if(!cp || !cp.id) return;
       const lp = localMap[cp.id];
       // 關鍵：上下架 / 售完 一律用本機值（本機沒有這筆才用範本預設）
       const enabled = lp ? (lp.enabled !== false) : (cp.enabled !== false);
       const soldOut = lp ? (lp.soldOut === true) : (cp.soldOut === true);
+      // v1 每日限量：今日已售不被範本覆蓋（見 mergeDailyFields）
+      const _daily = mergeDailyFields(lp, cp, _bd);
       merged.push({
         id: cp.id,
         sku: cp.sku || '',
@@ -924,7 +971,8 @@ export async function fetchTemplateMenuFromHQ(){
         sortOrder: Number(cp.sortOrder || 0),
         sizes: Array.isArray(cp.sizes) ? cp.sizes : (lp && Array.isArray(lp.sizes) ? lp.sizes : []),
         enabled,
-        soldOut
+        soldOut,
+        ..._daily
       });
       usedIds.add(cp.id);
       cloudCount++;
@@ -978,12 +1026,15 @@ export async function fetchAndMergeMenuFromFirebase(storeCode){
     localProds.forEach(p => { if(p && p.id) localMap[p.id] = p; });
     const merged = [];
     const usedIds = new Set();
+        const _bd = getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
         data.products.forEach(cp => {
       if(!cp || !cp.id) return;
       const lp = localMap[cp.id];
       // 菜單管理讀取：上下架 / 售完 一律以雲端（自己 storeId 上次上傳）為準
       const enabled = (cp.enabled !== false);
       const soldOut = (cp.soldOut === true);
+      // v1 每日限量：今日已售不被雲端舊數字蓋回去（見 mergeDailyFields）
+      const _daily = mergeDailyFields(lp, cp, _bd);
       merged.push({
         id: cp.id,
         sku: cp.sku || '', 
@@ -996,7 +1047,8 @@ export async function fetchAndMergeMenuFromFirebase(storeCode){
         sortOrder: Number(cp.sortOrder || 0),
         enabled,
         sizes: Array.isArray(cp.sizes) ? cp.sizes : (lp && Array.isArray(lp.sizes) ? lp.sizes : []),
-        soldOut
+        soldOut,
+        ..._daily
       });
       usedIds.add(cp.id);
       cloudCount++;
@@ -1071,13 +1123,16 @@ function applyCloudMenu(data){
       const lp = localMap[cp.id];
       const enabled = lp ? (lp.enabled !== false) : (cp.enabled !== false);
       const soldOut = lp ? (lp.soldOut === true) : (cp.soldOut === true);
+      // v1 每日限量：今日已售不被雲端舊數字蓋回去（見 mergeDailyFields）
+      const _bd = getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
+      const _daily = mergeDailyFields(lp, cp, _bd);
       merged.push({
         id: cp.id, sku: cp.sku || '', name: cp.name || '', price: Number(cp.price || 0),
         category: cp.category || '未分類', image: cp.image || '',
         description: cp.description || '',
         modules: Array.isArray(cp.modules) ? cp.modules : [],
         sizes: Array.isArray(cp.sizes) ? cp.sizes : (lp && Array.isArray(lp.sizes) ? lp.sizes : []),
-        sortOrder: Number(cp.sortOrder || 0), enabled, soldOut
+        sortOrder: Number(cp.sortOrder || 0), enabled, soldOut, ..._daily
 
       });
       usedIds.add(cp.id);
@@ -1219,6 +1274,7 @@ export async function publishMenuToFirebase(){
     image: p.image || '',
     enabled: p.enabled !== false,
     soldOut: p.soldOut === true,
+    ...dailyFieldsForUpload(p),
     sortOrder: Number(p.sortOrder || 0),
     sizes: Array.isArray(p.sizes) ? p.sizes.map(s => ({
       name: String(s.name || '').trim(),
