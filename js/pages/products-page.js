@@ -539,6 +539,15 @@ export function renderProductsTable(){
       const nameColor = off ? '#dc2626' : '#0f172a';
       const priceColor= off ? '#dc2626' : '#1d4ed8';
       const rowBg     = off ? '#fef2f2' : '#fff';
+      // v1 每日限量（文字版列表）：今日已售 / 剩餘，供欄位 title 與售完提示用
+      const _bd = getCurrentBusinessDay(state.settings && state.settings.businessHours ? state.settings.businessHours : {});
+      const _dlLimit = parseDailyLimit(p.dailyLimit);
+      const _dlSold = getDailySoldToday(p, _bd);
+      const _dlRemaining = getDailyRemaining(p, _bd);
+      const _dlSoldOut = _dlLimit !== null && _dlSold >= _dlLimit;
+      const _dlTitle = _dlLimit === null
+        ? '每日限量，空白=不限量；今日已售 ' + _dlSold + ' 份'
+        : '每日限量，空白=不限量；今日已售 ' + _dlSold + ' / 限量 ' + _dlLimit + ' 份，今日剩 ' + _dlRemaining + ' 份';
 
       const row = document.createElement('div');
       row.className = 'draggable';          // 給 drag-sort 用
@@ -551,7 +560,9 @@ export function renderProductsTable(){
       row.innerHTML =
         '<span class="drag-handle" style="flex:0 0 20px;text-align:center;cursor:grab;color:#94a3b8;font-size:'+fsName+'px">⣿</span>'+
         '<span style="flex:0 0 24px;text-align:center;color:'+dotColor+';font-size:'+(fsName+2)+'px">'+(off?'⛔':'●')+'</span>'+
-        '<span style="flex:1;font-weight:600;color:'+nameColor+';overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+escapeHtml(p.name)+(off?'（已下架）':'')+'</span>'+
+        '<span style="flex:1;font-weight:600;color:'+nameColor+';overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+escapeHtml(p.name)+(off?'（已下架）':'')+'</span>' +
+        '<input class="daily-limit-input" type="number" min="0" step="1" placeholder="不限量" title="'+escapeAttr(_dlTitle)+'" value="'+(_dlLimit === null ? '' : String(_dlLimit))+'" ' +
+          'style="flex:0 0 52px;width:52px;padding:2px;text-align:center;border:1px solid '+(_dlSoldOut ? '#dc2626' : '#cbd5e1')+';border-radius:6px;font-size:'+fsMeta+'px;'+(_dlSoldOut ? 'background:#fef2f2;color:#dc2626' : '')+'">' +
         '<span style="flex:0 0 90px;color:'+(off?'#dc2626':'#64748b')+';font-size:'+fsMeta+'px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+escapeHtml(p.category)+'</span>'+
         '<span style="flex:0 0 64px;text-align:right;font-weight:700;color:'+priceColor+'">'+money(p.price)+'</span>'+
         '<input class="pos-input" type="number" min="1" title="輸入位置後按 Enter 直接跳位" '+
@@ -594,6 +605,15 @@ export function renderProductsTable(){
         sorted.splice(pos-1, 0, moved);
         sorted.forEach((x,i)=> x.sortOrder = i);
         state.products.sort((a,b)=>a.sortOrder-b.sortOrder);
+        persistAll(); renderProductsTable();
+        if(window.refreshPublicProducts) window.refreshPublicProducts();
+        autoPushIfMaster();
+      };
+
+      // 每日限量（文字版列表）：change 才儲存，避免打字中重繪搶走焦點；只改 limit，不動 dailySold / dailySoldDate
+      const dlInput = row.querySelector('.daily-limit-input');
+      dlInput.onchange = ()=>{
+        p.dailyLimit = parseDailyLimit(dlInput.value);
         persistAll(); renderProductsTable();
         if(window.refreshPublicProducts) window.refreshPublicProducts();
         autoPushIfMaster();
